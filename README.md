@@ -9,6 +9,9 @@ A Phaser-based web game where the player helps Princess May search for her lost 
 - **Audio Feedback**: Sound effects for various actions like opening doors, searching, and finding the crown.
 - **Progress Tracking**: The game tracks the number of turns taken to find the crown.
 
+- **Works Offline**: Installable as an app (PWA); after one online visit it runs without a connection.
+- **Any Screen**: Layouts for portrait phones, landscape phones, tablets and desktop.
+
 ## Getting Started
 
 ### Prerequisites
@@ -36,13 +39,14 @@ A Phaser-based web game where the player helps Princess May search for her lost 
    npm run dev
    ```
 
-2. Open your browser and navigate to `http://localhost:3000` to play the game.
+2. Open your browser and navigate to `http://localhost:3000/lost-crown/` to play the game.
 
 ## Project Structure
 
 - `src/`: Contains the source code for the game.
   - `audio.ts`: Handles audio playback for various game actions.
   - `main.ts`: The main entry point for the game.
+  - `layout.ts`: Computes the responsive layout for each screen shape.
   - `maze.ts`: Generates the maze and handles game logic.
 - `public/`: Contains static assets like images and icons.
 - `package.json`: Contains project metadata and dependencies.

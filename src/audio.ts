@@ -6,6 +6,8 @@ let ctx: AudioContext | null = null;
 
 function getCtx(): AudioContext {
   if (!ctx) ctx = new AudioContext();
+  // Mobile browsers suspend audio until a gesture, and again after backgrounding the app
+  if (ctx.state !== 'running') void ctx.resume().catch(() => {});
   return ctx;
 }
 

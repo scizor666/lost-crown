@@ -1,10 +1,15 @@
 import Phaser from 'phaser';
-import type { MazeData, Direction } from './maze';
+import '@fontsource/nunito/latin-400.css';
+import '@fontsource/nunito/latin-700.css';
+import './style.css';
+import type { MazeData, Direction, Room, RoomTheme, SearchSpot } from './maze';
 import { generateMaze, THEME_NAMES } from './maze';
 import {
   playDoorOpen, playSearch, playEmpty,
   playCrownFound, playWinFanfare, playStep,
 } from './audio';
+import { computeView, roomLayout, screenLayout } from './layout';
+import type { View, RoomLayout } from './layout';
 import { registerSW } from 'virtual:pwa-register';
 
 registerSW({ immediate: true });
@@ -13,12 +18,10 @@ registerSW({ immediate: true });
 // ─────────────────────────────────────────────
 //  CONSTANTS
 // ─────────────────────────────────────────────
-const W = 800;
-const H = 600;
 const GRID_COLS = 5;
 const GRID_ROWS = 5;
 
-const ROOM_COLORS: Record<string, number[]> = {
+const ROOM_COLORS: Record<RoomTheme, [number, number]> = {
   throne:      [0x6b21a8, 0x9333ea],
   bedroom:     [0xdb2777, 0xf472b6],
   library:     [0x1d4ed8, 0x60a5fa],
@@ -36,68 +39,173 @@ const ROOM_COLORS: Record<string, number[]> = {
   dining:      [0x831843, 0xfda4af],
 };
 
+const FONT = '"Nunito", sans-serif';
+const DELTA: Record<Direction, [number, number]> = {
+  N: [0, -1], S: [0, 1], E: [1, 0], W: [-1, 0],
+};
+const IS_TOUCH = window.matchMedia('(pointer: coarse)').matches;
+
+// ─────────────────────────────────────────────
+//  RESPONSIVE BASE SCENE
+// ─────────────────────────────────────────────
+const RELAYOUT = 'relayout';
+const container = document.getElementById('game-container')!;
+const measure = (): View =>
+  computeView(container.clientWidth, container.clientHeight, window.devicePixelRatio);
+let view = measure();
+
+/**
+ * Scenes keep their state in fields and create every game object in draw(), so
+ * the screen can be rebuilt for a new size or orientation without losing progress.
+ */
+abstract class ResponsiveScene extends Phaser.Scene {
+  protected abstract draw(): void;
+
+  protected mount(): void {
+    this.game.events.on(RELAYOUT, this.relayout, this);
+    this.events.once('shutdown', () => this.game.events.off(RELAYOUT, this.relayout, this));
+    this.fitCamera();
+    this.draw();
+  }
+
+  private relayout(): void {
+    this.tweens.killAll();
+    this.children.getAll().slice().forEach(o => o.destroy());
+    this.fitCamera();
+    this.draw();
+  }
+
+  private fitCamera(): void {
+    this.cameras.main.setSize(view.pxW, view.pxH).setOrigin(0, 0).setZoom(view.k);
+  }
+
+  protected label(
+    x: number, y: number, text: string | string[], size: number, color: string,
+    style: Phaser.Types.GameObjects.Text.TextStyle = {},
+  ): Phaser.GameObjects.Text {
+    return this.add.text(x, y, text, {
+      fontFamily: FONT, fontSize: `${size}px`, color,
+      resolution: Math.max(1, view.k),
+      ...style,
+    }).setOrigin(0.5);
+  }
+
+  /** Adds an image scaled to the given height */
+  protected sprite(x: number, y: number, key: string, height: number): Phaser.GameObjects.Image {
+    const img = this.add.image(x, y, key);
+    return img.setScale(height / img.height);
+  }
+
+  protected bob(target: Phaser.GameObjects.Image, dy: number, duration: number): void {
+    this.tweens.add({
+      targets: target, y: target.y + dy,
+      yoyo: true, repeat: -1, duration, ease: 'Sine.easeInOut',
+    });
+  }
+
+  protected nightSky(): void {
+    const bg = this.add.graphics();
+    bg.fillGradientStyle(0x4c1d95, 0x4c1d95, 0x1e1b4b, 0x1e1b4b, 1);
+    bg.fillRect(0, 0, view.W, view.H);
+  }
+
+  protected bigButton(text: string, box: { y: number; w: number; h: number }, onPress: () => void): void {
+    const { y, w, h } = box;
+    const x = view.W / 2;
+    const bg = this.add.graphics();
+    const paint = (color: number) => {
+      bg.clear();
+      bg.fillStyle(color, 1);
+      bg.fillRoundedRect(x - w / 2, y - h / 2, w, h, h / 2);
+    };
+    paint(0xfbbf24);
+    this.label(x, y, text, 27, '#7c2d12', { fontStyle: 'bold' });
+    const zone = this.add.zone(x, y, w, h).setInteractive({ cursor: 'pointer' });
+    zone.on('pointerover', () => paint(0xfde68a));
+    zone.on('pointerout', () => paint(0xfbbf24));
+    zone.on('pointerdown', onPress);
+  }
+
+  private leaving = false;
+
+  protected startGame(): void {
+    if (this.leaving) return;
+    this.leaving = true;
+    this.cameras.main.fadeOut(400, 0, 0, 0);
+    this.time.delayedCall(420, () => {
+      this.leaving = false;
+      this.scene.start('Game');
+    });
+  }
+}
+
 // ─────────────────────────────────────────────
 //  BOOT SCENE
 // ─────────────────────────────────────────────
-class BootScene extends Phaser.Scene {
+class BootScene extends ResponsiveScene {
+  private progress = 0;
+  private fill?: Phaser.GameObjects.Graphics;
+
   constructor() { super('Boot'); }
 
   preload(): void {
-    // Draw a simple loading bar
-    const bar = this.add.graphics();
-    bar.fillStyle(0xffffff, 0.3);
-    bar.fillRoundedRect(W / 2 - 200, H / 2 - 16, 400, 32, 16);
-
-    const fill = this.add.graphics();
+    this.mount();
     this.load.on('progress', (v: number) => {
-      fill.clear();
-      fill.fillStyle(0xfbbf24, 1);
-      fill.fillRoundedRect(W / 2 - 196, H / 2 - 12, 392 * v, 24, 12);
+      this.progress = v;
+      this.paintProgress();
     });
-
-    this.add.text(W / 2, H / 2 - 60, '👑 Lost Crown', {
-      fontFamily: '"Nunito", sans-serif',
-      fontSize: '40px',
-      color: '#fbbf24',
-      stroke: '#7c2d12',
-      strokeThickness: 6,
-    }).setOrigin(0.5);
-
-    this.add.text(W / 2, H / 2 + 60, 'Loading castle…', {
-      fontFamily: '"Nunito", sans-serif',
-      fontSize: '20px',
-      color: '#fde68a',
-    }).setOrigin(0.5);
-
+    // Relative to the page, so the URLs match the offline cache exactly
     this.load.setBaseURL(import.meta.env.BASE_URL);
-    this.load.image('may',   '/assets/may.png');
-    this.load.image('didi',  '/assets/didi.png');
-    this.load.image('crown', '/assets/crown.png');
+    this.load.image('may',   'assets/may.png');
+    this.load.image('didi',  'assets/didi.png');
+    this.load.image('crown', 'assets/crown.png');
   }
 
   create(): void {
     this.scene.start('Title');
+  }
+
+  protected draw(): void {
+    const { W, H } = view;
+    const bar = this.add.graphics();
+    bar.fillStyle(0xffffff, 0.3);
+    bar.fillRoundedRect(W / 2 - 200, H / 2 - 16, 400, 32, 16);
+    this.fill = this.add.graphics();
+    this.paintProgress();
+    this.label(W / 2, H / 2 - 60, '👑 Lost Crown', 40, '#fbbf24', { stroke: '#7c2d12', strokeThickness: 6 });
+    this.label(W / 2, H / 2 + 60, 'Loading castle…', 20, '#fde68a');
+  }
+
+  private paintProgress(): void {
+    if (!this.fill || this.progress < 0.07) return;
+    this.fill.clear();
+    this.fill.fillStyle(0xfbbf24, 1);
+    this.fill.fillRoundedRect(view.W / 2 - 196, view.H / 2 - 12, 392 * this.progress, 24, 12);
   }
 }
 
 // ─────────────────────────────────────────────
 //  TITLE SCENE
 // ─────────────────────────────────────────────
-class TitleScene extends Phaser.Scene {
+class TitleScene extends ResponsiveScene {
   constructor() { super('Title'); }
 
   create(): void {
-    // Gradient bg
-    const bg = this.add.graphics();
-    bg.fillGradientStyle(0x4c1d95, 0x4c1d95, 0x1e1b4b, 0x1e1b4b, 1);
-    bg.fillRect(0, 0, W, H);
+    this.mount();
+    this.input.keyboard?.on('keydown-SPACE', () => this.startGame());
+  }
+
+  protected draw(): void {
+    const { W, H } = view;
+    const L = screenLayout(view);
+
+    this.nightSky();
 
     // Stars
     for (let i = 0; i < 80; i++) {
-      const x = Phaser.Math.Between(0, W);
-      const y = Phaser.Math.Between(0, H * 0.7);
-      const r = Math.random() * 2 + 0.5;
-      const star = this.add.circle(x, y, r, 0xffffff, Math.random() * 0.8 + 0.2);
+      const star = this.add.circle(
+        Phaser.Math.Between(0, W), Phaser.Math.Between(0, H * 0.7),
+        Math.random() * 2 + 0.5, 0xffffff, Math.random() * 0.8 + 0.2);
       this.tweens.add({
         targets: star,
         alpha: { from: 0.2, to: 1 },
@@ -108,19 +216,13 @@ class TitleScene extends Phaser.Scene {
       });
     }
 
-    // Castle silhouette (drawn with graphics)
     this.drawCastleSilhouette();
 
-    // Title
-    const title = this.add.text(W / 2, 75, '👑 Lost Crown', {
-      fontFamily: '"Nunito", sans-serif',
-      fontSize: '56px',
-      color: '#fbbf24',
+    const title = this.label(W / 2, L.title.y, '👑 Lost Crown', L.title.size, '#fbbf24', {
       stroke: '#7c2d12',
       strokeThickness: 8,
       shadow: { offsetX: 3, offsetY: 3, color: '#000', blur: 8, fill: true },
-    }).setOrigin(0.5);
-
+    });
     this.tweens.add({
       targets: title,
       scaleX: 1.04, scaleY: 1.04,
@@ -128,8 +230,7 @@ class TitleScene extends Phaser.Scene {
       duration: 1200, ease: 'Sine.easeInOut',
     });
 
-    // Crown sparkle (center, below title)
-    const crown = this.add.image(W / 2, 170, 'crown').setScale(0.20);
+    const crown = this.sprite(W / 2, L.crown.y, 'crown', L.crown.h);
     this.tweens.add({
       targets: crown,
       angle: { from: -8, to: 8 },
@@ -137,84 +238,33 @@ class TitleScene extends Phaser.Scene {
       duration: 900, ease: 'Sine.easeInOut',
     });
 
-    // May sprite — pinned to left side, well clear of center text
-    const may = this.add.image(115, 410, 'may').setScale(0.30);
-    this.tweens.add({
-      targets: may, y: 400,
-      yoyo: true, repeat: -1,
-      duration: 1400, ease: 'Sine.easeInOut',
-    });
+    this.bob(this.sprite(L.chars.mayX, L.chars.y, 'may', L.chars.mayH), -10, 1400);
+    this.bob(this.sprite(L.chars.didiX, L.chars.y + 8, 'didi', L.chars.didiH), 10, 1100);
 
-    // Didi sprite — pinned to right side
-    const didi = this.add.image(W - 105, 415, 'didi').setScale(0.24);
-    this.tweens.add({
-      targets: didi, y: 425,
-      yoyo: true, repeat: -1,
-      duration: 1100, ease: 'Sine.easeInOut',
-    });
-
-    // Story text — center column, safely between the two character sprites
-    this.add.text(W / 2, 250, [
-      'Princess May was playing with Didi and her cat fish pole…',
-      'and accidentally lost her crown somewhere in the 25-room castle!',
+    this.label(W / 2, L.body.y,
+      'Princess May was playing with Didi and her cat fish pole… ' +
+      'and accidentally lost her crown somewhere in the 25-room castle! ' +
       'Help them search every room to find it! 🐾',
-    ], {
-      fontFamily: '"Nunito", sans-serif',
-      fontSize: '15px',
-      color: '#e9d5ff',
-      align: 'center',
-      wordWrap: { width: 480 },
-      lineSpacing: 6,
-    }).setOrigin(0.5);
+      L.body.size, '#e9d5ff',
+      { align: 'center', wordWrap: { width: L.body.width }, lineSpacing: 3 });
 
-    // Instructions
-    this.add.text(W / 2, 370, '🗝️  Use arrow keys (or on-screen buttons) to move\n🔍  Click objects in each room to search them', {
-      fontFamily: '"Nunito", sans-serif',
-      fontSize: '13px',
-      color: '#c4b5fd',
-      align: 'center',
-      wordWrap: { width: 420 },
-      lineSpacing: 4,
-    }).setOrigin(0.5);
+    this.label(W / 2, L.hint.y,
+      IS_TOUCH
+        ? '🗝️  Tap the arrows or doors to move\n🔍  Tap objects in each room to search them'
+        : '🗝️  Use arrow keys (or click arrows and doors) to move\n🔍  Click objects in each room to search them',
+      L.hint.size, '#c4b5fd',
+      { align: 'center', wordWrap: { width: L.body.width }, lineSpacing: 4 });
 
-    // Play button
-    const btnBg = this.add.graphics();
-    btnBg.fillStyle(0xfbbf24, 1);
-    btnBg.fillRoundedRect(W / 2 - 100, 460, 200, 55, 28);
-
-    const btnText = this.add.text(W / 2, 487, '✨  Play!', {
-      fontFamily: '"Nunito", sans-serif',
-      fontSize: '26px',
-      color: '#7c2d12',
-      fontStyle: 'bold',
-    }).setOrigin(0.5);
-
-    const btn = this.add.zone(W / 2, 487, 200, 55).setInteractive({ cursor: 'pointer' });
-    btn.on('pointerover', () => {
-      btnBg.clear();
-      btnBg.fillStyle(0xfde68a, 1);
-      btnBg.fillRoundedRect(W / 2 - 100, 460, 200, 55, 28);
-      this.tweens.add({ targets: btnText, scaleX: 1.06, scaleY: 1.06, duration: 100 });
-    });
-    btn.on('pointerout', () => {
-      btnBg.clear();
-      btnBg.fillStyle(0xfbbf24, 1);
-      btnBg.fillRoundedRect(W / 2 - 100, 460, 200, 55, 28);
-      this.tweens.add({ targets: btnText, scaleX: 1, scaleY: 1, duration: 100 });
-    });
-    btn.on('pointerdown', () => {
-      this.cameras.main.fadeOut(400, 0, 0, 0);
-      this.time.delayedCall(420, () => this.scene.start('Game'));
-    });
-
-    this.input.keyboard!.on('keydown-SPACE', () => {
-      this.cameras.main.fadeOut(400, 0, 0, 0);
-      this.time.delayedCall(420, () => this.scene.start('Game'));
-    });
+    this.bigButton('✨  Play!', L.button, () => this.startGame());
   }
 
   private drawCastleSilhouette(): void {
+    const { W, H } = view;
     const g = this.add.graphics();
+    // Drawn on an 800x600 sheet, then centred and scaled to the screen
+    const s = Math.min(W / 700, H / 600);
+    g.setScale(s).setPosition(W / 2 - 400 * s, H / 2 - 300 * s);
+
     g.fillStyle(0x1e1b4b, 0.9);
     // Main body
     g.fillRect(120, 200, 560, 250);
@@ -231,51 +281,49 @@ class TitleScene extends Phaser.Scene {
     g.fillStyle(0x4c1d95, 1);
     g.fillRect(350, 310, 100, 140);
     g.fillCircle(400, 315, 50);
-    g.fillStyle(0x1e1b4b, 0.9);
   }
 }
 
 // ─────────────────────────────────────────────
 //  GAME SCENE
 // ─────────────────────────────────────────────
-class GameScene extends Phaser.Scene {
+class GameScene extends ResponsiveScene {
+  // Game state (survives a relayout)
   private maze!: MazeData;
   private currentCol = 0;
   private currentRow = 0;
   private turnCount = 0;
   private crownFound = false;
+  private moving = false;
+  private message?: { text: string; color: string };
+  private messageTimer?: Phaser.Time.TimerEvent;
 
-  // UI Groups
-  private roomContainer!: Phaser.GameObjects.Container;
-  private hudContainer!: Phaser.GameObjects.Container;
-  private navButtons: { dir: Direction; btn: Phaser.GameObjects.Container }[] = [];
+  // Display objects (rebuilt by draw)
+  private L!: RoomLayout;
+  private roomContainer?: Phaser.GameObjects.Container;
+  private navButtons: { dir: Direction; bg: Phaser.GameObjects.Graphics; txt: Phaser.GameObjects.Text }[] = [];
   private miniMapCells: Phaser.GameObjects.Rectangle[][] = [];
   private miniMapPlayer!: Phaser.GameObjects.Arc;
   private turnText!: Phaser.GameObjects.Text;
   private roomNameText!: Phaser.GameObjects.Text;
   private messageText!: Phaser.GameObjects.Text;
-  private messageTimer?: Phaser.Time.TimerEvent;
 
   constructor() { super('Game'); }
 
   create(): void {
-    this.navButtons = [];
-    this.miniMapCells = [];
     this.maze = generateMaze();
     this.currentCol = this.maze.startCol;
     this.currentRow = this.maze.startRow;
     this.turnCount = 0;
     this.crownFound = false;
+    this.moving = false;
+    this.message = undefined;
+    this.messageTimer = undefined;
 
-    this.buildHUD();
-    this.buildNavButtons();
-    this.renderRoom();
-    this.updateMiniMap();
-    this.updateNavButtons();
+    this.mount();
 
     // Keyboard
-    this.input.keyboard!.on('keydown', (e: KeyboardEvent) => {
-      if (this.crownFound) return;
+    this.input.keyboard?.on('keydown', (e: KeyboardEvent) => {
       const map: Record<string, Direction> = {
         ArrowUp: 'N', KeyW: 'N',
         ArrowDown: 'S', KeyS: 'S',
@@ -289,252 +337,185 @@ class GameScene extends Phaser.Scene {
     this.cameras.main.fadeIn(400);
   }
 
+  protected draw(): void {
+    this.L = roomLayout(view);
+    this.roomContainer = undefined;
+    this.buildHUD();
+    this.buildNavButtons();
+    this.renderRoom();
+    this.updateMiniMap();
+    this.updateNavButtons();
+  }
+
+  private get room(): Room {
+    return this.maze.grid[this.currentRow][this.currentCol];
+  }
+
   // ── HUD ──────────────────────────────────────
   private buildHUD(): void {
-    this.hudContainer = this.add.container(0, 0);
+    const { W, H, mode } = view;
+    const { barH, roomBottom, map, messageY } = this.L;
 
-    // Top bar
-    const topBar = this.add.graphics();
-    topBar.fillStyle(0x0f0a1e, 0.92);
-    topBar.fillRect(0, 0, W, 58);
+    const panels = this.add.graphics().setDepth(10);
+    panels.fillStyle(0x0f0a1e, 0.92);
+    panels.fillRect(0, 0, W, barH);
+    if (roomBottom < H) {
+      // Control panel under the room
+      panels.fillStyle(0x0f0a1e, 1);
+      panels.fillRect(0, roomBottom, W, H - roomBottom);
+      panels.fillStyle(0x7c3aed, 1);
+      panels.fillRect(0, roomBottom, W, 3);
+    }
 
-    // Crown icon + title
-    const hudTitle = this.add.text(16, 12, '👑 Lost Crown', {
-      fontFamily: '"Nunito", sans-serif',
-      fontSize: '22px', color: '#fbbf24', fontStyle: 'bold',
-    });
+    // Not enough width for the game title in portrait: the room name takes its place
+    const portrait = mode === 'portrait';
+    if (!portrait) {
+      this.label(16, barH / 2, '👑 Lost Crown', 22, '#fbbf24', { fontStyle: 'bold' })
+        .setOrigin(0, 0.5).setDepth(11);
+    }
+    this.roomNameText = this.label(portrait ? 16 : W / 2, barH / 2, '', portrait ? 23 : 20, '#e9d5ff', { fontStyle: 'bold' })
+      .setOrigin(portrait ? 0 : 0.5, 0.5).setDepth(11);
+    this.turnText = this.label(W - 16, barH / 2, `Turns: ${this.turnCount}`, 20, '#fde68a')
+      .setOrigin(1, 0.5).setDepth(11);
 
-    this.roomNameText = this.add.text(W / 2, 12, '', {
-      fontFamily: '"Nunito", sans-serif',
-      fontSize: '18px', color: '#e9d5ff',
-    }).setOrigin(0.5, 0);
+    // Mini-map
+    panels.fillStyle(0x1e1b4b, 0.9);
+    panels.fillRoundedRect(map.x, map.y, map.size, map.size, 10);
+    this.label(map.x + map.size / 2, map.y + 10, 'Map', 13, '#a78bfa').setDepth(11);
 
-    this.turnText = this.add.text(W - 16, 12, 'Turns: 0', {
-      fontFamily: '"Nunito", sans-serif',
-      fontSize: '18px', color: '#fde68a',
-    }).setOrigin(1, 0);
-
-    // Mini-map area
-    const mapBg = this.add.graphics();
-    mapBg.fillStyle(0x1e1b4b, 0.9);
-    mapBg.fillRoundedRect(W - 148, 65, 138, 138, 10);
-
-    this.add.text(W - 79, 70, 'Map', {
-      fontFamily: '"Nunito", sans-serif', fontSize: '11px', color: '#a78bfa',
-    }).setOrigin(0.5, 0);
-
-    // Build mini-map cells
     this.miniMapCells = [];
+    const pitch = this.mapPitch;
     for (let r = 0; r < GRID_ROWS; r++) {
       this.miniMapCells[r] = [];
       for (let c = 0; c < GRID_COLS; c++) {
-        const x = (W - 148) + 12 + c * 23;
-        const y = 84 + r * 23;
-        const cell = this.add.rectangle(x, y, 19, 19, 0x312e81, 1).setOrigin(0, 0);
-        this.miniMapCells[r][c] = cell;
+        const { x, y } = this.mapCell(c, r);
+        this.miniMapCells[r][c] = this.add.rectangle(x, y, pitch - 4, pitch - 4, 0x312e81, 1).setDepth(11);
       }
     }
+    this.miniMapPlayer = this.add.arc(0, 0, 5.5, 0, 360, false, 0xfbbf24, 1).setDepth(20);
 
-    this.miniMapPlayer = this.add.arc(0, 0, 5, 0, 360, false, 0xfbbf24, 1);
+    // Popup messages; restored if one was showing before a relayout
+    this.messageText = this.label(W / 2, messageY, this.message?.text ?? '', 21, this.message?.color ?? '#fde68a', {
+      align: 'center',
+      backgroundColor: 'rgba(15, 10, 30, 0.85)',
+      padding: { x: 16, y: 10 },
+      wordWrap: { width: Math.min(420, W - 72) },
+    }).setDepth(100).setAlpha(this.message ? 1 : 0);
+  }
 
-    // Message text (center screen popups)
-    this.messageText = this.add.text(W / 2, H / 2 - 40, '', {
-      fontFamily: '"Nunito", sans-serif',
-      fontSize: '22px', color: '#fde68a',
-      stroke: '#000', strokeThickness: 4,
-      align: 'center', wordWrap: { width: 420 },
-    }).setOrigin(0.5).setDepth(100).setAlpha(0);
+  private get mapPitch(): number {
+    return (this.L.map.size - 24) / GRID_COLS;
+  }
 
-    this.hudContainer.add([
-      topBar, hudTitle, this.roomNameText, this.turnText,
-      mapBg, this.miniMapPlayer,
-    ]);
-    this.hudContainer.setDepth(10);
+  private mapCell(col: number, row: number): { x: number; y: number } {
+    const { map } = this.L;
+    const pitch = this.mapPitch;
+    return { x: map.x + 12 + (col + 0.5) * pitch, y: map.y + 19 + (row + 0.5) * pitch };
   }
 
   // ── NAV BUTTONS ──────────────────────────────
   private buildNavButtons(): void {
-    const dirs: { dir: Direction; label: string; dx: number; dy: number }[] = [
-      { dir: 'N', label: '▲', dx: 0, dy: -52 },
-      { dir: 'S', label: '▼', dx: 0, dy:  52 },
-      { dir: 'E', label: '▶', dx: 52, dy:  0 },
-      { dir: 'W', label: '◀', dx: -52, dy: 0 },
-    ];
+    const { pad } = this.L;
+    const labels: Record<Direction, string> = { N: '▲', S: '▼', E: '▶', W: '◀' };
 
-    const cx = 80;
-    const cy = H - 80;
-
-    dirs.forEach(({ dir, label, dx, dy }) => {
-      const bg = this.add.graphics();
-      const txt = this.add.text(0, 0, label, {
-        fontFamily: '"Nunito", sans-serif',
-        fontSize: '22px', color: '#fff',
-      }).setOrigin(0.5);
-
-      const zone = this.add.zone(0, 0, 44, 44).setInteractive({ cursor: 'pointer' });
-      zone.on('pointerdown', () => this.tryMove(dir));
+    this.navButtons = (Object.keys(labels) as Direction[]).map(dir => {
+      const [dx, dy] = DELTA[dir];
+      const x = pad.x + dx * pad.offset;
+      const y = pad.y + dy * pad.offset;
+      const bg = this.add.graphics({ x, y }).setDepth(12);
+      // U+FE0E keeps iOS from swapping the arrows for emoji
+      const txt = this.label(x, y, `${labels[dir]}\uFE0E`, 26, '#fff').setDepth(13);
+      const size = pad.r * 2 + 6;
+      const zone = this.add.zone(x, y, size, size).setDepth(14).setInteractive({ cursor: 'pointer' });
       zone.on('pointerover', () => {
         bg.clear();
         bg.fillStyle(0xfbbf24, 1);
-        bg.fillCircle(0, 0, 22);
+        bg.fillCircle(0, 0, pad.r);
       });
       zone.on('pointerout', () => this.drawNavBtn(bg, dir));
-
-      const container = this.add.container(cx + dx, cy + dy, [bg, txt, zone]);
-      container.setDepth(12);
-      this.drawNavBtn(bg, dir);
-      this.navButtons.push({ dir, btn: container });
+      zone.on('pointerdown', () => this.tryMove(dir));
+      return { dir, bg, txt };
     });
   }
 
   private drawNavBtn(bg: Phaser.GameObjects.Graphics, dir: Direction): void {
+    const { r } = this.L.pad;
+    const active = this.room.doors[dir];
     bg.clear();
-    const room = this.maze.grid[this.currentRow][this.currentCol];
-    const active = room.doors[dir];
     bg.fillStyle(active ? 0x7c3aed : 0x374151, active ? 0.9 : 0.4);
-    bg.fillCircle(0, 0, 22);
+    bg.fillCircle(0, 0, r);
     bg.lineStyle(2, active ? 0xc4b5fd : 0x4b5563, 1);
-    bg.strokeCircle(0, 0, 22);
+    bg.strokeCircle(0, 0, r);
   }
 
   private updateNavButtons(): void {
-    this.navButtons.forEach(({ dir, btn }) => {
-      const bg = btn.getAt(0) as Phaser.GameObjects.Graphics;
-      const txt = btn.getAt(1) as Phaser.GameObjects.Text;
-      const room = this.maze.grid[this.currentRow][this.currentCol];
-      const active = room.doors[dir];
+    this.navButtons.forEach(({ dir, bg, txt }) => {
       this.drawNavBtn(bg, dir);
-      txt.setColor(active ? '#fff' : '#6b7280');
+      txt.setColor(this.room.doors[dir] ? '#fff' : '#6b7280');
     });
   }
 
   // ── MINI MAP ─────────────────────────────────
   private updateMiniMap(): void {
-    const { grid } = this.maze;
-    for (let r = 0; r < GRID_ROWS; r++) {
-      for (let c = 0; c < GRID_COLS; c++) {
-        const room = grid[r][c];
-        let color = 0x312e81;
-        if (room.explored) {
-          const themeColors = ROOM_COLORS[room.theme] ?? [0x4c1d95, 0x7c3aed];
-          color = themeColors[0] as number;
-        }
-        this.miniMapCells[r][c].setFillStyle(color);
-      }
-    }
-    // Player dot
-    const x = (W - 148) + 12 + this.currentCol * 23 + 9;
-    const y = 84 + this.currentRow * 23 + 9;
-    this.miniMapPlayer.setPosition(x, y).setDepth(20);
+    this.maze.grid.forEach((row, r) => row.forEach((room, c) => {
+      this.miniMapCells[r][c].setFillStyle(room.explored ? ROOM_COLORS[room.theme][0] : 0x312e81);
+    }));
+    const { x, y } = this.mapCell(this.currentCol, this.currentRow);
+    this.miniMapPlayer.setPosition(x, y);
   }
 
   // ── ROOM RENDERING ────────────────────────────
   private renderRoom(): void {
-    if (this.roomContainer) this.roomContainer.destroy();
-    this.roomContainer = this.add.container(0, 0);
-    this.roomContainer.setDepth(1);
+    this.roomContainer?.destroy();
+    const roomContainer = this.add.container(0, 0).setDepth(1);
+    this.roomContainer = roomContainer;
 
-    const room = this.maze.grid[this.currentRow][this.currentCol];
-    const themeColors = ROOM_COLORS[room.theme] ?? [0x4c1d95, 0x7c3aed];
-    const [darkC, lightC] = themeColors;
+    const { W } = view;
+    const { barH, roomBottom, floorH, card } = this.L;
+    const room = this.room;
+    const [darkC, lightC] = ROOM_COLORS[room.theme];
 
     // Background gradient
     const bgGfx = this.add.graphics();
-    bgGfx.fillGradientStyle(darkC as number, darkC as number, lightC as number, lightC as number, 1);
-    bgGfx.fillRect(0, 58, W, H - 58);
-    this.roomContainer.add(bgGfx);
+    bgGfx.fillGradientStyle(darkC, darkC, lightC, lightC, 1);
+    bgGfx.fillRect(0, barH, W, roomBottom - barH);
+    roomContainer.add(bgGfx);
 
     // Floor
+    const floorTop = roomBottom - floorH;
     const floorGfx = this.add.graphics();
     floorGfx.fillStyle(0x0f0a1e, 0.35);
-    floorGfx.fillRect(0, H - 110, W, 110);
+    floorGfx.fillRect(0, floorTop, W, floorH);
     // Floor tiles
-    for (let i = 0; i < 9; i++) {
-      floorGfx.lineStyle(1, 0xffffff, 0.06);
-      floorGfx.lineBetween(i * 90, H - 110, i * 90, H);
-    }
-    for (let i = 0; i < 5; i++) {
-      floorGfx.lineStyle(1, 0xffffff, 0.06);
-      floorGfx.lineBetween(0, H - 110 + i * 28, W, H - 110 + i * 28);
-    }
-    this.roomContainer.add(floorGfx);
+    floorGfx.lineStyle(1, 0xffffff, 0.06);
+    for (let x = 0; x < W; x += 90) floorGfx.lineBetween(x, floorTop, x, roomBottom);
+    for (let y = floorTop; y < roomBottom; y += 28) floorGfx.lineBetween(0, y, W, y);
+    roomContainer.add(floorGfx);
 
     // Doors (rendered as archways)
     this.drawDoors(room);
 
-    // Room name
-    this.roomNameText.setText(THEME_NAMES[room.theme] ?? room.theme);
+    this.roomNameText.setText(THEME_NAMES[room.theme]);
 
     // Decorative arch top
     const archGfx = this.add.graphics();
     archGfx.fillStyle(0x000000, 0.2);
-    archGfx.fillRect(0, 58, W, 28);
-    this.roomContainer.add(archGfx);
-
-    // Search spots
-    const spotPositions = [
-      { x: 160, y: H - 300 },
-      { x: W / 2, y: H - 300 },
-      { x: W - 160, y: H - 300 },
-    ];
-
-    room.searchSpots.forEach((spot, i) => {
-      const pos = spotPositions[i] ?? { x: 200 + i * 200, y: H - 160 };
-
-      // Spot base glow
-      const glowGfx = this.add.graphics();
-      glowGfx.fillStyle(0xffffff, 0.06);
-      glowGfx.fillEllipse(pos.x, pos.y + 10, 90, 28);
-      this.roomContainer.add(glowGfx);
-
-      // The spot icon
-      const spotBg = this.add.graphics();
-      spotBg.fillStyle(spot.searched ? 0x374151 : (lightC as number), spot.searched ? 0.6 : 0.9);
-      spotBg.fillRoundedRect(pos.x - 44, pos.y - 48, 88, 64, 14);
-      spotBg.lineStyle(3, 0xffffff, spot.searched ? 0.2 : 0.6);
-      spotBg.strokeRoundedRect(pos.x - 44, pos.y - 48, 88, 64, 14);
-      this.roomContainer.add(spotBg);
-
-      const emojiTxt = this.add.text(pos.x, pos.y - 24, spot.emoji, { fontSize: '30px' }).setOrigin(0.5);
-      const labelTxt = this.add.text(pos.x, pos.y + 6, spot.label, {
-        fontFamily: '"Nunito", sans-serif', fontSize: '11px',
-        color: spot.searched ? '#6b7280' : '#fff',
-        align: 'center', wordWrap: { width: 80 },
-      }).setOrigin(0.5);
-      this.roomContainer.add([emojiTxt, labelTxt]);
-
-      // Searched overlay
-      if (spot.searched) {
-        const searchedTxt = this.add.text(pos.x, pos.y - 24, '✓', {
-          fontFamily: '"Nunito", sans-serif', fontSize: '26px', color: '#4ade80',
-        }).setOrigin(0.5);
-        this.roomContainer.add(searchedTxt);
-      }
-
-      // Interactable zone
-      if (!spot.searched && !this.crownFound) {
-        const zone = this.add.zone(pos.x, pos.y - 16, 88, 64).setInteractive({ cursor: 'pointer' });
-        zone.on('pointerover', () => {
-          this.tweens.add({ targets: [spotBg, emojiTxt], y: '-=4', duration: 80, ease: 'Power1' });
-        });
-        zone.on('pointerout', () => {
-          this.tweens.add({ targets: [spotBg, emojiTxt], y: '+=4', duration: 80, ease: 'Power1' });
-        });
-        zone.on('pointerdown', () => this.searchSpot(spot.id));
-        this.roomContainer.add(zone);
-      }
-    });
+    archGfx.fillRect(0, barH, W, 28);
+    roomContainer.add(archGfx);
 
     // Characters
     this.drawCharacters();
 
+    // Search spots
+    room.searchSpots.forEach((spot, i) => this.drawSearchSpot(spot, card.xs[i], lightC));
+
     // Sparkle particles if room has crown (don't reveal which spot)
-    if (room.hasCrown && !room.searchSpots.find(s => s.searched && s.hasCrown)) {
+    if (room.hasCrown && !this.crownFound) {
       for (let i = 0; i < 8; i++) {
-        const sx = Phaser.Math.Between(100, W - 100);
-        const sy = Phaser.Math.Between(150, H - 120);
-        const spark = this.add.text(sx, sy, '✨', { fontSize: '12px' }).setAlpha(0);
-        this.roomContainer.add(spark);
+        const sx = Phaser.Math.Between(60, W - 60);
+        const sy = Phaser.Math.Between(barH + 60, floorTop);
+        const spark = this.label(sx, sy, '✨', 14, '#fff').setAlpha(0);
+        roomContainer.add(spark);
         this.tweens.add({
           targets: spark, alpha: { from: 0, to: 0.8 }, y: sy - 20,
           yoyo: true, repeat: -1,
@@ -545,85 +526,120 @@ class GameScene extends Phaser.Scene {
     }
   }
 
-  private drawDoors(room: { doors: Record<Direction, boolean> }): void {
+  private drawSearchSpot(spot: SearchSpot, x: number, color: number): void {
+    const { w, h, y } = this.L.card;
+
+    // The whole card lives in one container so it can lift on hover
+    const cardBox = this.add.container(x, y);
+    const bg = this.add.graphics();
+    bg.fillStyle(0x0f0a1e, 0.25);
+    bg.fillRoundedRect(-w / 2, -h / 2 + 5, w, h, 16);
+    bg.fillStyle(spot.searched ? 0x374151 : color, spot.searched ? 0.6 : 0.95);
+    bg.fillRoundedRect(-w / 2, -h / 2, w, h, 16);
+    bg.lineStyle(3, 0xffffff, spot.searched ? 0.2 : 0.6);
+    bg.strokeRoundedRect(-w / 2, -h / 2, w, h, 16);
+
+    const emoji = this.label(0, -h * 0.16, spot.emoji, 38, '#fff').setAlpha(spot.searched ? 0.35 : 1);
+    const name = this.label(0, h * 0.3, spot.label, 15, spot.searched ? '#9ca3af' : '#fff', {
+      fontStyle: 'bold', stroke: '#1f1235', strokeThickness: spot.searched ? 0 : 3,
+    });
+    // Long names shrink to stay on one line
+    name.setScale(Math.min(1, (w - 10) / name.width));
+    cardBox.add([bg, emoji, name]);
+    if (spot.searched) cardBox.add(this.label(0, -h * 0.16, '✓', 34, '#4ade80', { fontStyle: 'bold' }));
+    this.roomContainer!.add(cardBox);
+
+    if (spot.searched || this.crownFound) return;
+    const zone = this.add.zone(x, y, w, h).setInteractive({ cursor: 'pointer' });
+    const lift = (to: number) => this.tweens.add({ targets: cardBox, y: to, duration: 80, ease: 'Power1' });
+    zone.on('pointerover', () => lift(y - 4));
+    zone.on('pointerout', () => lift(y));
+    zone.on('pointerdown', () => this.searchSpot(spot.id));
+    this.roomContainer!.add(zone);
+  }
+
+  private drawDoors(room: Room): void {
+    const { W } = view;
+    const { barH, roomBottom, northDoorH, sideDoor } = this.L;
     const gfx = this.add.graphics();
+    this.roomContainer!.add(gfx);
     const doorColor = 0x1a0533;
     const archColor = 0x7c3aed;
 
-    // North door (top center) - arch using slice
+    const arch = (x: number, y: number, r: number, from: number, to: number) => {
+      gfx.fillStyle(archColor, 0.7);
+      gfx.slice(x, y, r, Phaser.Math.DegToRad(from), Phaser.Math.DegToRad(to), false);
+      gfx.fillPath();
+    };
+    // Doors can be tapped as well as the arrow buttons
+    const tappable = (dir: Direction, x: number, y: number, w: number, h: number) => {
+      const zone = this.add.zone(x, y, w, h).setInteractive({ cursor: 'pointer' });
+      zone.on('pointerdown', () => this.tryMove(dir));
+      this.roomContainer!.add(zone);
+    };
+
+    // North door (top center)
     if (room.doors.N) {
       gfx.fillStyle(doorColor, 1);
-      gfx.fillRect(W / 2 - 40, 58, 80, 60);
-      gfx.fillStyle(archColor, 0.7);
-      gfx.slice(W / 2, 118, 42, Phaser.Math.DegToRad(180), Phaser.Math.DegToRad(360), false);
-      gfx.fillPath();
+      gfx.fillRect(W / 2 - 40, barH, 80, northDoorH);
+      arch(W / 2, barH + northDoorH, 42, 180, 360);
       gfx.fillStyle(0xfde68a, 0.25);
-      gfx.fillRect(W / 2 - 3, 72, 6, 46);
+      gfx.fillRect(W / 2 - 3, barH + 14, 6, northDoorH - 14);
+      tappable('N', W / 2, barH + northDoorH / 2, 96, northDoorH);
     }
     // South door (bottom center)
     if (room.doors.S) {
       gfx.fillStyle(doorColor, 1);
-      gfx.fillRect(W / 2 - 40, H - 90, 80, 90);
-      gfx.fillStyle(archColor, 0.7);
-      gfx.slice(W / 2, H - 90, 42, Phaser.Math.DegToRad(180), Phaser.Math.DegToRad(360), false);
-      gfx.fillPath();
+      gfx.fillRect(W / 2 - 40, roomBottom - 90, 80, 90);
+      arch(W / 2, roomBottom - 90, 42, 180, 360);
+      tappable('S', W / 2, roomBottom - 45, 96, 90);
     }
-    // West door (left center)
+    // West / east doors
+    const { y, w, h } = sideDoor;
     if (room.doors.W) {
       gfx.fillStyle(doorColor, 1);
-      gfx.fillRect(0, H / 2 - 50, 60, 100);
-      gfx.fillStyle(archColor, 0.7);
-      gfx.slice(60, H / 2, 52, Phaser.Math.DegToRad(90), Phaser.Math.DegToRad(270), false);
-      gfx.fillPath();
+      gfx.fillRect(0, y - h / 2, w, h);
+      arch(w, y, Math.min(w, h / 2), 90, 270);
+      tappable('W', w / 2, y, w + 12, h);
     }
-    // East door (right center)
     if (room.doors.E) {
       gfx.fillStyle(doorColor, 1);
-      gfx.fillRect(W - 60, H / 2 - 50, 60, 100);
-      gfx.fillStyle(archColor, 0.7);
-      gfx.slice(W - 60, H / 2, 52, Phaser.Math.DegToRad(270), Phaser.Math.DegToRad(90), false);
-      gfx.fillPath();
+      gfx.fillRect(W - w, y - h / 2, w, h);
+      arch(W - w, y, Math.min(w, h / 2), 270, 90);
+      tappable('E', W - w / 2, y, w + 12, h);
     }
-
-    this.roomContainer.add(gfx);
   }
 
   private drawCharacters(): void {
-    const may = this.add.image(W / 2 - 70, H - 155, 'may').setScale(0.28);
-    const didi = this.add.image(W / 2 + 60, H - 145, 'didi').setScale(0.22);
-
-    this.tweens.add({ targets: may, y: H - 165, yoyo: true, repeat: -1, duration: 1200, ease: 'Sine.easeInOut' });
-    this.tweens.add({ targets: didi, y: H - 135, yoyo: true, repeat: -1, duration: 900,  ease: 'Sine.easeInOut' });
-
-    this.roomContainer.add([may, didi]);
+    const { h, bottom } = this.L.chars;
+    const x = view.W / 2;
+    const may = this.sprite(x - h * 0.31, bottom - h / 2, 'may', h);
+    const didi = this.sprite(x + h * 0.33, bottom - h * 0.4 - 8, 'didi', h * 0.8);
+    this.bob(may, -8, 1200);
+    this.bob(didi, 8, 900);
+    this.roomContainer!.add([may, didi]);
   }
 
   // ── MOVEMENT ─────────────────────────────────
   private tryMove(dir: Direction): void {
-    if (this.crownFound) return;
-    const room = this.maze.grid[this.currentRow][this.currentCol];
-    if (!room.doors[dir]) {
+    if (this.crownFound || this.moving) return;
+    if (!this.room.doors[dir]) {
       this.showMessage('🚫 No door that way!', '#ff6b6b');
       return;
     }
 
     playDoorOpen();
     playStep();
-    this.turnCount++;
-    this.turnText.setText(`Turns: ${this.turnCount}`);
+    this.addTurn();
+    this.moving = true;
 
-    const DELTA: Record<Direction, [number, number]> = {
-      N: [0, -1], S: [0, 1], E: [1, 0], W: [-1, 0],
-    };
-    const [dc, dr] = DELTA[dir];
-    this.currentCol += dc;
-    this.currentRow += dr;
-
-    this.maze.grid[this.currentRow][this.currentCol].explored = true;
-
-    // Slide camera
     this.cameras.main.fadeOut(200, 0, 0, 0);
     this.time.delayedCall(210, () => {
+      const [dc, dr] = DELTA[dir];
+      this.currentCol += dc;
+      this.currentRow += dr;
+      this.room.explored = true;
+      this.moving = false;
       this.renderRoom();
       this.updateMiniMap();
       this.updateNavButtons();
@@ -631,16 +647,20 @@ class GameScene extends Phaser.Scene {
     });
   }
 
+  private addTurn(): void {
+    this.turnCount++;
+    this.turnText.setText(`Turns: ${this.turnCount}`);
+  }
+
   // ── SEARCHING ────────────────────────────────
   private searchSpot(spotId: string): void {
-    if (this.crownFound) return;
-    const room = this.maze.grid[this.currentRow][this.currentCol];
+    if (this.crownFound || this.moving) return;
+    const room = this.room;
     const spot = room.searchSpots.find(s => s.id === spotId);
     if (!spot || spot.searched) return;
 
     spot.searched = true;
-    this.turnCount++;
-    this.turnText.setText(`Turns: ${this.turnCount}`);
+    this.addTurn();
     playSearch();
 
     if (spot.hasCrown) {
@@ -670,11 +690,14 @@ class GameScene extends Phaser.Scene {
     }
   }
 
-  private showMessage(msg: string, color = '#fde68a', duration = 1600): void {
-    if (this.messageTimer) this.messageTimer.remove();
-    this.messageText.setText(msg).setColor(color).setAlpha(1);
-    this.tweens.add({ targets: this.messageText, y: H / 2 - 60, duration: 200, ease: 'Back.out' });
+  private showMessage(text: string, color = '#fde68a', duration = 1600): void {
+    this.messageTimer?.remove();
+    this.message = { text, color };
+    this.tweens.killTweensOf(this.messageText);
+    this.messageText.setText(text).setColor(color).setAlpha(1).setY(this.L.messageY + 14);
+    this.tweens.add({ targets: this.messageText, y: this.L.messageY, duration: 200, ease: 'Back.out' });
     this.messageTimer = this.time.delayedCall(duration, () => {
+      this.message = undefined;
       this.tweens.add({ targets: this.messageText, alpha: 0, duration: 400 });
     });
   }
@@ -683,20 +706,29 @@ class GameScene extends Phaser.Scene {
 // ─────────────────────────────────────────────
 //  WIN SCENE
 // ─────────────────────────────────────────────
-class WinScene extends Phaser.Scene {
+interface WinData { turns: number; roomName: string; spotLabel: string }
+
+class WinScene extends ResponsiveScene {
+  private result!: WinData;
+
   constructor() { super('Win'); }
 
-  create(data: { turns: number; roomName: string; spotLabel: string }): void {
+  create(data: WinData): void {
+    this.result = data;
     playWinFanfare();
+    this.mount();
+    this.input.keyboard?.on('keydown-SPACE', () => this.startGame());
+  }
 
-    // Dark gradient bg
-    const bg = this.add.graphics();
-    bg.fillGradientStyle(0x4c1d95, 0x4c1d95, 0x1e1b4b, 0x1e1b4b, 1);
-    bg.fillRect(0, 0, W, H);
+  protected draw(): void {
+    const { W, H, mode } = view;
+    const L = screenLayout(view);
+
+    this.nightSky();
 
     // Confetti burst
+    const colors = [0xfbbf24, 0xf472b6, 0x60a5fa, 0x4ade80, 0xe879f9, 0xfde68a];
     for (let i = 0; i < 60; i++) {
-      const colors = [0xfbbf24, 0xf472b6, 0x60a5fa, 0x4ade80, 0xe879f9, 0xfde68a];
       const x = Phaser.Math.Between(0, W);
       const conf = this.add.rectangle(x, -20,
         Phaser.Math.Between(6, 14), Phaser.Math.Between(6, 14),
@@ -714,10 +746,9 @@ class WinScene extends Phaser.Scene {
 
     // Stars
     for (let i = 0; i < 40; i++) {
-      const s = this.add.text(
+      const s = this.label(
         Phaser.Math.Between(0, W), Phaser.Math.Between(0, H),
-        '⭐', { fontSize: `${Phaser.Math.Between(14, 26)}px` }
-      ).setAlpha(0);
+        '⭐', Phaser.Math.Between(14, 26), '#fff').setAlpha(0);
       this.tweens.add({
         targets: s, alpha: { from: 0, to: 0.9 },
         yoyo: true, repeat: -1,
@@ -726,89 +757,82 @@ class WinScene extends Phaser.Scene {
       });
     }
 
-    // Crown sparkle — top center
-    const crown = this.add.image(W / 2, 80, 'crown').setScale(0.35).setAlpha(0);
-    this.tweens.add({ targets: crown, alpha: 1, scaleX: 0.40, scaleY: 0.40, yoyo: true, repeat: -1, duration: 800 });
-    this.tweens.add({ targets: crown, y: 70, yoyo: true, repeat: -1, duration: 1200, ease: 'Sine.easeInOut' });
+    const crown = this.sprite(W / 2, L.crown.y, 'crown', L.crown.h);
+    this.tweens.add({
+      targets: crown, scale: crown.scale * 1.12,
+      yoyo: true, repeat: -1, duration: 800, ease: 'Sine.easeInOut',
+    });
 
-    // Title — below crown
-    const title = this.add.text(W / 2, 165, '👑 Crown Found! 👑', {
-      fontFamily: '"Nunito", sans-serif',
-      fontSize: '48px', color: '#fbbf24',
+    const title = this.label(W / 2, L.title.y + 5, '👑 Crown Found! 👑', L.title.size * 0.85, '#fbbf24', {
       stroke: '#7c2d12', strokeThickness: 8,
       shadow: { offsetX: 3, offsetY: 3, color: '#000', blur: 8, fill: true },
-    }).setOrigin(0.5).setAlpha(0);
-    this.tweens.add({ targets: title, alpha: 1, y: 160, duration: 600, delay: 200, ease: 'Back.out' });
+    }).setAlpha(0);
+    this.tweens.add({ targets: title, alpha: 1, y: L.title.y, duration: 600, delay: 200, ease: 'Back.out' });
 
-    // May + Didi celebrating — sides of the screen, clear of all text
-    const may  = this.add.image(110, 420, 'may').setScale(0.30);
-    const didi = this.add.image(W - 100, 425, 'didi').setScale(0.24);
-    this.tweens.add({ targets: may, y: 405, angle: { from: -8, to: 8 }, yoyo: true, repeat: -1, duration: 600 });
-    this.tweens.add({ targets: didi, y: 410, angle: { from: 8, to: -8 }, yoyo: true, repeat: -1, duration: 500 });
+    // May + Didi celebrating
+    const may = this.sprite(L.chars.mayX, L.chars.y, 'may', L.chars.mayH);
+    const didi = this.sprite(L.chars.didiX, L.chars.y, 'didi', L.chars.didiH);
+    this.tweens.add({ targets: may, y: may.y - 14, angle: { from: -8, to: 8 }, yoyo: true, repeat: -1, duration: 600 });
+    this.tweens.add({ targets: didi, y: didi.y - 14, angle: { from: 8, to: -8 }, yoyo: true, repeat: -1, duration: 500 });
 
-    // Details — center column between the two sprites
-    this.add.text(W / 2, 260, [
-      `May found her crown in the ${data.roomName}`,
-      `hiding inside the ${data.spotLabel}! 🎉`,
-      '',
-      `🐾 Total turns taken: ${data.turns}`,
-    ], {
-      fontFamily: '"Nunito", sans-serif',
-      fontSize: '18px', color: '#e9d5ff',
-      align: 'center', lineSpacing: 6,
-      wordWrap: { width: 500 },
-    }).setOrigin(0.5);
+    const { roomName, spotLabel, turns } = this.result;
+    this.label(W / 2, L.body.y,
+      `May found her crown in the ${roomName} hiding inside the ${spotLabel}! 🎉\n\n🐾 Total turns taken: ${turns}`,
+      L.body.size + 2, '#e9d5ff',
+      { align: 'center', wordWrap: { width: L.body.width }, lineSpacing: 4 });
 
-    // Play again button
-    const btnBg = this.add.graphics();
-    btnBg.fillStyle(0xfbbf24, 1);
-    btnBg.fillRoundedRect(W / 2 - 120, 440, 240, 58, 29);
+    this.bigButton('🔄 Play Again!', L.button, () => this.startGame());
 
-    const btnTxt = this.add.text(W / 2, 469, '🔄 Play Again!', {
-      fontFamily: '"Nunito", sans-serif',
-      fontSize: '26px', color: '#7c2d12', fontStyle: 'bold',
-    }).setOrigin(0.5);
-
-    const zone = this.add.zone(W / 2, 469, 240, 58).setInteractive({ cursor: 'pointer' });
-    zone.on('pointerover', () => {
-      btnBg.clear();
-      btnBg.fillStyle(0xfde68a, 1);
-      btnBg.fillRoundedRect(W / 2 - 120, 440, 240, 58, 29);
-    });
-    zone.on('pointerout', () => {
-      btnBg.clear();
-      btnBg.fillStyle(0xfbbf24, 1);
-      btnBg.fillRoundedRect(W / 2 - 120, 440, 240, 58, 29);
-    });
-    zone.on('pointerdown', () => {
-      this.cameras.main.fadeOut(400, 0, 0, 0);
-      this.time.delayedCall(420, () => this.scene.start('Game'));
-    });
-
-    this.input.keyboard!.on('keydown-SPACE', () => {
-      this.cameras.main.fadeOut(400, 0, 0, 0);
-      this.time.delayedCall(420, () => this.scene.start('Game'));
-    });
-
-    const hintTxt = this.add.text(W / 2, 515, 'Press SPACE to play again', {
-      fontFamily: '"Nunito", sans-serif', fontSize: '13px', color: '#a78bfa',
-    }).setOrigin(0.5);
-    this.tweens.add({ targets: hintTxt, alpha: { from: 0.4, to: 1 }, yoyo: true, repeat: -1, duration: 900 });
+    if (!IS_TOUCH && mode === 'regular') {
+      const hint = this.label(W / 2, L.button.y + 48, 'Press SPACE to play again', 14, '#a78bfa');
+      this.tweens.add({ targets: hint, alpha: { from: 0.4, to: 1 }, yoyo: true, repeat: -1, duration: 900 });
+    }
   }
 }
 
 // ─────────────────────────────────────────────
-//  PHASER GAME CONFIG
+//  STARTUP
 // ─────────────────────────────────────────────
-new Phaser.Game({
-  type: Phaser.AUTO,
-  width: W,
-  height: H,
-  backgroundColor: '#0f0a1e',
-  parent: 'game-container',
-  scene: [BootScene, TitleScene, GameScene, WinScene],
-  scale: {
-    mode: Phaser.Scale.FIT,
-    autoCenter: Phaser.Scale.CENTER_BOTH,
-  },
-});
+function launch(): void {
+  view = measure();
+  const game = new Phaser.Game({
+    type: Phaser.AUTO,
+    width: view.pxW,
+    height: view.pxH,
+    backgroundColor: '#0f0a1e',
+    parent: container,
+    scene: [BootScene, TitleScene, GameScene, WinScene],
+    scale: {
+      // Sized by hand: the canvas has one pixel per device pixel, scaled down by CSS
+      mode: Phaser.Scale.NONE,
+      zoom: 1 / view.dpr,
+    },
+  });
+
+  const refit = () => {
+    const next = measure();
+    if (next.pxW === view.pxW && next.pxH === view.pxH && next.dpr === view.dpr) return;
+    view = next;
+    game.scale.setZoom(1 / view.dpr);
+    // Phaser leaves the old CSS size in place when zoom is 1, so set it before it measures
+    game.canvas.style.width = `${view.pxW / view.dpr}px`;
+    game.canvas.style.height = `${view.pxH / view.dpr}px`;
+    game.scale.resize(view.pxW, view.pxH);
+    game.events.emit(RELAYOUT);
+  };
+  game.events.once('ready', () => {
+    let pending = 0;
+    // Coalesce the burst of sizes reported while a device rotates
+    new ResizeObserver(() => {
+      window.clearTimeout(pending);
+      pending = window.setTimeout(refit, 80);
+    }).observe(container);
+  });
+
+  if (import.meta.env.DEV) Object.assign(window, { game });
+}
+
+// Canvas text doesn't wait for web fonts, so load them first (but never block on them)
+const fontsReady = Promise.all(['400', '700'].map(w => document.fonts.load(`${w} 20px Nunito`)));
+const timeout = new Promise(resolve => window.setTimeout(resolve, 2000));
+void Promise.race([fontsReady, timeout]).catch(() => {}).then(launch);
